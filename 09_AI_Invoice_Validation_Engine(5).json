@@ -1,0 +1,473 @@
+{
+  "name": "09_AI_Invoice_Validation_Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "invoice upload portal",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "invoice_file",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf, .jpg, .jpeg, .png",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        0,
+        208
+      ],
+      "id": "a2180edc-f7f4-4b65-9f00-fdd605bef784",
+      "name": "On form submission",
+      "webhookId": "ae6c4fdd-8d8a-4453-9321-279b10b2729a"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "invoice_file",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        16
+      ],
+      "id": "10d7cd45-de13-4f03-8b62-2a3135b58d5c",
+      "name": "Extract from File"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Extract the invoice data from the raw PDF text below.\nReturn numeric values as pure numbers without currency symbols (e.g., 1000.00).\nFormat invoice_date strictly as YYYY-MM-DD.\nIf a field is missing in the document, return null.\n\nRAW INVOICE TEXT:\n{{ $json.text }}",
+        "hasOutputParser": true,
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        672,
+        -96
+      ],
+      "id": "7b3456f3-e6bb-4f69-acc5-255876af5718",
+      "name": "Basic LLM Chain"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        688,
+        144
+      ],
+      "id": "2b054b42-40c8-4d1d-b44b-df32faafd99d",
+      "name": "Google Gemini Chat Model",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "xXJH2HMzFeScAiX0",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"vendor_name\": \"Example Corp Ltd.\",\n  \"invoice_number\": \"INV-2026-001\",\n  \"invoice_date\": \"2026-11-23\",\n  \"currency\": \"USD\",\n  \"net_amount\": 1000.00,\n  \"vat_amount\": 230.00,\n  \"total_amount\": 1230.00\n}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        816,
+        144
+      ],
+      "id": "0d7b47d3-98d9-465f-a314-44fd2ce1a765",
+      "name": "Structured Output Parser"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// 1. Pobieramy obiekt zwrócony przez Basic LLM Chain (siedzi w polu \"output\")\nconst data = $json.output || $json;\n\n// Bezpieczne pobranie nazwy pliku PDF z pierwszego klocka formularza\nlet fileName = 'unknown.pdf';\ntry {\n  fileName = $('On form submission').first().binary?.invoice_file?.fileName || 'unknown.pdf';\n} catch (e) {}\n\n// 2. Konwersja kwot na czyste liczby\nconst net = data.net_amount !== null && data.net_amount !== undefined ? Number(data.net_amount) : null;\nconst vat = data.vat_amount !== null && data.vat_amount !== undefined ? Number(data.vat_amount) : null;\nconst total = data.total_amount !== null && data.total_amount !== undefined ? Number(data.total_amount) : null;\n\nconst errors = [];\n\n// 3. Walidacja obowiązkowych pól i formatu daty\nif (!data.vendor_name) errors.push('Missing vendor_name');\nif (!data.invoice_number) errors.push('Missing invoice_number');\n\nconst isValidDate = typeof data.invoice_date === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(data.invoice_date);\nif (!isValidDate) {\n  errors.push('Invalid or missing invoice_date');\n}\n\n// 4. Twarda weryfikacja matematyczna (Netto + VAT == Brutto)\nif (net === null || vat === null || total === null || isNaN(net) || isNaN(vat) || isNaN(total)) {\n  errors.push('Missing numeric amounts');\n} else {\n  const calculatedTotal = Math.round((net + vat) * 100) / 100;\n  const diff = Math.abs(calculatedTotal - total);\n  if (diff > 0.02) {\n    errors.push(`Math mismatch: ${net} + ${vat} = ${calculatedTotal}, invoice states ${total} (diff: ${diff.toFixed(2)})`);\n  }\n}\n\n// 5. Deterministyczny odcisk palca (hash) ze sprzedawcy + numeru faktury\nconst normalizedKey = `${(data.vendor_name || '').trim().toLowerCase()}|${(data.invoice_number || '').trim().toLowerCase()}`;\nlet hash = 2166136261;\nfor (let i = 0; i < normalizedKey.length; i++) {\n  hash ^= normalizedKey.charCodeAt(i);\n  hash = Math.imul(hash, 16777619);\n}\nconst invoiceHash = 'inv_' + (hash >>> 0).toString(16);\n\n// 6. Status końcowy pasujący 1:1 do kolumn w tabeli Supabase \"invoices\"\nconst status = errors.length === 0 ? 'APPROVED' : 'NEEDS_REVIEW';\n\nreturn {\n  json: {\n    invoice_hash: invoiceHash,\n    vendor_name: data.vendor_name || 'UNKNOWN',\n    invoice_number: data.invoice_number || 'UNKNOWN',\n    invoice_date: isValidDate ? data.invoice_date : null,\n    currency: (data.currency || 'USD').toUpperCase(),\n    net_amount: net,\n    vat_amount: vat,\n    total_amount: total,\n    status: status,\n    validation_errors: errors.length > 0 ? errors.join(' | ') : null,\n    source_file_name: fileName\n  }\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1024,
+        208
+      ],
+      "id": "d8f5533e-f39a-4900-b5af-6917783c781c",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "tableId": "invoices",
+        "dataToSend": "autoMapInputData"
+      },
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1248,
+        208
+      ],
+      "id": "eb6da4e5-ea5b-4eb7-bf31-45a07bedc055",
+      "name": "Create a row",
+      "retryOnFail": false,
+      "credentials": {
+        "supabaseApi": {
+          "id": "WDhD64YDRG0AbXQ9",
+          "name": "Supabase account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "3d117c10-f3f7-484d-81f2-104dc915e505",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "NEEDS_REVIEW",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1472,
+        112
+      ],
+      "id": "82e71d8f-a05f-479c-8cae-f249e530aaa1",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "=ACTION REQUIRED: Invoice Validation Failed - {{ $json.invoice_number }} ({{ $json.vendor_name }})",
+        "message": "=Automated Accounting Guard flagged an invoice that requires manual review before payment:  • Vendor: {{ $json.vendor_name }} • Invoice #: {{ $json.invoice_number }} • File: {{ $json.source_file_name }} • Extracted Amounts: Net {{ $json.net_amount }} | VAT {{ $json.vat_amount }} | Total {{ $json.total_amount }} {{ $json.currency }}  DETECTED ERRORS: {{ $json.validation_errors }}  Status in Supabase: {{ $json.status }}",
+        "options": {
+          "sendTo": "krystianmake@gmail.com"
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1696,
+        112
+      ],
+      "id": "c334e989-e363-44f8-b403-be1f447bcc27",
+      "name": "Create a draft",
+      "webhookId": "be09159c-f185-4309-b9ae-40d7dd73e123",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "xIPOAsr04X6IaHeD",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "8cc07092-71ac-4bee-8ef3-d2de089238a9",
+              "leftValue": "={{ $binary.invoice_file.mimeType }}",
+              "rightValue": "application/pdf",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        224,
+        208
+      ],
+      "id": "24cc3d17-9e41-42cf-a2b2-c7ecfab614b3",
+      "name": "If1"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "Extract the invoice or receipt data directly from the attached image.\nReturn numeric values as pure numbers without currency symbols (e.g., 1000.00).\nFormat invoice_date strictly as YYYY-MM-DD.\nIf a field is missing in the document, return null.",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "type": "HumanMessagePromptTemplate",
+              "messageType": "imageBinary",
+              "binaryImageDataKey": "invoice_file"
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        672,
+        416
+      ],
+      "id": "8d0046d4-0292-4233-964c-ea01a3c2feef",
+      "name": "Vision LLM Chain"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        688,
+        640
+      ],
+      "id": "28c9ac2e-51f5-4b5f-8560-d2a99785692e",
+      "name": "Google Gemini Chat Model1",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "xXJH2HMzFeScAiX0",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\n  \"vendor_name\": \"Example Corp Ltd.\",\n  \"invoice_number\": \"INV-2026-001\",\n  \"invoice_date\": \"2026-11-23\",\n  \"currency\": \"USD\",\n  \"net_amount\": 1000.00,\n  \"vat_amount\": 230.00,\n  \"total_amount\": 1230.00\n}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        816,
+        640
+      ],
+      "id": "1bc71de4-8208-4852-96c2-51972d634148",
+      "name": "Structured Output Parser1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "999551da-993f-4b60-95bc-86449a19d70a",
+              "name": "status",
+              "value": "DUPLICATE_BLOCKED",
+              "type": "string"
+            },
+            {
+              "id": "dc969c34-a99f-4d4f-93ae-91ee881c3315",
+              "name": "message",
+              "value": "Invoice already exists in Supabase (idempotency check triggered).",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1472,
+        304
+      ],
+      "id": "27c70ba7-454f-45d2-a9a4-0731cf27aaa6",
+      "name": "Duplicate blocked"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "On form submission": {
+      "main": [
+        [
+          {
+            "node": "If1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract from File": {
+      "main": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Basic LLM Chain": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Create a row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create a row": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Duplicate blocked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "Create a draft",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "If1": {
+      "main": [
+        [
+          {
+            "node": "Extract from File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Vision LLM Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Vision LLM Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser1": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Vision LLM Chain",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vision LLM Chain": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "7bb7b4a0-7910-481c-b10d-ed47ec75bf04",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "72c8eabe7804f39cd7e58bae2c3fb053054abde2acff93fb202ed190b110da9c"
+  },
+  "nodeGroups": [],
+  "id": "1wiWRy7KZwpLjeZA",
+  "tags": []
+}
